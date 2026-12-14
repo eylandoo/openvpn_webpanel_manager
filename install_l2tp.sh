@@ -8,6 +8,7 @@ VPN_SUBNET="192.168.42.0/24"
 
 export DEBIAN_FRONTEND=noninteractive
 
+
 wait_for_apt_lock() {
     while fuser /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
         echo "Waiting for other apt/dpkg processes to release locks..."
@@ -109,8 +110,8 @@ hide-password
 modem
 name l2tpd
 proxyarp
-lcp-echo-interval 20
-lcp-echo-failure 4
+lcp-echo-interval 1
+lcp-echo-failure 3
 EOF
 
 touch /etc/ppp/chap-secrets
