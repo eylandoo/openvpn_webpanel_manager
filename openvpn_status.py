@@ -19,8 +19,10 @@ import re
 import urllib.request
 import urllib.error
 
-AGENT_VERSION = "20261013.3"
+AGENT_VERSION = "20261219.4"
 PORT = 7506
+NODE_AUTH_SECRET_FILE = "/root/.node_agent_secret"
+NODE_AUTH_MAX_SKEW = 300
 OPENVPN_CONF_DIR = "/etc/openvpn/server/"
 CCD_DIR = "/etc/openvpn/server/ccd/"
 OVPN_FILES_DIR = "/root/ovpnfiles/"
@@ -419,6 +421,47 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload.encode("utf-8"))
+
+    def _read_node_secret(self):
+        try:
+            with open(NODE_AUTH_SECRET_FILE, "rb") as f:
+                raw = f.read().strip()
+            if len(raw) == 64:
+                import binascii
+                k = binascii.unhexlify(raw)
+                if len(k) == 32:
+                    return k
+            if len(raw) == 32:
+                return raw
+        except Exception:
+            pass
+        return None
+
+    def _node_auth_ok(self, raw_body, allow_legacy_body=False):
+        secret = self._read_node_secret()
+        if not secret:
+            return True
+        import hmac as _hmac_lib
+        import hashlib as _hl
+        auth = self.headers.get("X-Node-Auth", "")
+        body_sha = self.headers.get("X-Node-Auth-Body-Sha256", "")
+        if not auth or not body_sha:
+            return False
+        try:
+            ts, sig = auth.split(".", 1)
+            if not ts.isdigit() or not sig:
+                return False
+            if abs(time.time() - int(ts)) > NODE_AUTH_MAX_SKEW:
+                return False
+            if _hl.sha256(raw_body).hexdigest() != body_sha:
+                if not (allow_legacy_body and body_sha in (
+                    _hl.sha256(b"").hexdigest(), _hl.sha256(b"{}").hexdigest()
+                )):
+                    return False
+            want = _hmac_lib.new(secret, (ts + "|" + body_sha).encode("utf-8"), _hl.sha256).hexdigest()
+            return _hmac_lib.compare_digest(sig, want)
+        except Exception:
+            return False
 
     def _get_system_stats(self):
         try:
@@ -2662,6 +2705,43 @@ class StatusHandler(BaseHTTPRequestHandler):
         os.replace(tmp, target)
         return True, "Reasons updated"
 
+    def _handle_ovpn_gate_passwords(self, item):
+        state_dir = "/etc/eylan-ovpn-gate"
+        content = item.get("content")
+        if not isinstance(content, str) or len(content) > 8 * 1024 * 1024:
+            return False, "Invalid content"
+        try:
+            data = json.loads(content)
+        except Exception:
+            return False, "Invalid JSON"
+        if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+            return False, "Invalid structure"
+        texts = data.get("texts", {})
+        if not isinstance(texts, dict):
+            return False, "Invalid structure"
+        for gid, pair in texts.items():
+            if not isinstance(gid, str) or len(gid) > 32 or not isinstance(pair, dict):
+                return False, "Invalid entry"
+            for value in pair.values():
+                if not isinstance(value, str) or len(value) > 400:
+                    return False, "Invalid entry"
+        for name, entry in data["users"].items():
+            if not isinstance(name, str) or len(name) > 128 or not isinstance(entry, dict):
+                return False, "Invalid entry"
+            if not isinstance(entry.get("h"), str) or len(entry["h"]) > 300:
+                return False, "Invalid entry"
+            if not isinstance(entry.get("t", ""), str) or len(entry.get("t", "")) > 32:
+                return False, "Invalid entry"
+        if not os.path.isdir(state_dir):
+            return False, "Gate is not installed"
+        target = os.path.join(state_dir, "passwords.json")
+        tmp = target + ".agent.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, target)
+        return True, "Passwords updated"
+
     def _handle_singbox_sync_inbound_users(self, item):
         inbound_tag = item.get("inbound_tag")
         users = item.get("users")
@@ -3127,6 +3207,9 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if not self._node_auth_ok(b"", allow_legacy_body=True):
+                self._send_json(401, {"success": False, "message": "unauthorized"})
+                return
             response_data = None
             with GLOBAL_DATA_STORE["lock"]:
                 if GLOBAL_DATA_STORE["data"]:
@@ -3152,6 +3235,9 @@ class StatusHandler(BaseHTTPRequestHandler):
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
             post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
+            if not self._node_auth_ok(post_data):
+                self._send_json(401, {"success": False, "message": "unauthorized"})
+                return
             data = json.loads(post_data or b"{}")
 
             if isinstance(data, dict):
@@ -3273,6 +3359,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                                 except Exception as e:
                                     success, msg = False, f"Write CRL/Index failed: {e}"
                                 else:
+                                    conf_changed = False
                                     try:
                                         conf_dir = "/etc/openvpn/server"
                                         for name in os.listdir(conf_dir):
@@ -3285,26 +3372,31 @@ class StatusHandler(BaseHTTPRequestHandler):
                                                 if "crl-verify" not in content:
                                                     with open(fp, "a", encoding="utf-8") as f:
                                                         f.write("\ncrl-verify crl.pem\n")
+                                                    conf_changed = True
                                             except Exception:
                                                 pass
                                     except Exception as e:
                                         success, msg = False, f"Ensure crl-verify failed: {e}"
                                     else:
                                         restart_mode = (item.get("restart_mode") or "active").strip().lower()
-                                        try:
-                                            subprocess.run(["systemctl", "daemon-reload"], check=False)
-                                            if restart_mode == "all":
-                                                subprocess.run(["bash", "-lc", "systemctl restart 'openvpn-server@*'"], check=False)
-                                            else:
-                                                subprocess.run(
-                                                    ["bash", "-lc",
-                                                     "systemctl list-units --type=service --state=active \"openvpn-server@*\" --no-legend | awk '{print $1}' | xargs -r systemctl restart"],
-                                                    check=False
-                                                )
-                                            success, msg = True, "CRL/index synced and OpenVPN restarted"
+                                        if restart_mode == "none" and not conf_changed:
+                                            success, msg = True, "CRL/index synced"
                                             res_extra = {"restart_mode": restart_mode}
-                                        except Exception as e:
-                                            success, msg = False, f"Restart failed: {e}"
+                                        else:
+                                            try:
+                                                subprocess.run(["systemctl", "daemon-reload"], check=False)
+                                                if restart_mode == "all":
+                                                    subprocess.run(["bash", "-lc", "systemctl restart 'openvpn-server@*'"], check=False)
+                                                else:
+                                                    subprocess.run(
+                                                        ["bash", "-lc",
+                                                         "systemctl list-units --type=service --state=active \"openvpn-server@*\" --no-legend | awk '{print $1}' | xargs -r systemctl restart"],
+                                                        check=False
+                                                    )
+                                                success, msg = True, "CRL/index synced and OpenVPN restarted"
+                                                res_extra = {"restart_mode": restart_mode}
+                                            except Exception as e:
+                                                success, msg = False, f"Restart failed: {e}"
 
                     elif cmd == "update_cisco_config":
                         new_port = item.get("port")
@@ -3787,6 +3879,12 @@ class StatusHandler(BaseHTTPRequestHandler):
                             except:
                                 ok = False
 
+                            if ok:
+                                try:
+                                    self._wg1_rebuild_conf_from_peers_db()
+                                except:
+                                    pass
+
                             success = bool(ok)
                             msg = "WG1 peers synced" if ok else "WG1 peers sync completed with errors"
                         else:
@@ -4051,7 +4149,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                                 success = False
                                 msg = str(e)
 
-                        if not success and uname:
+                        if not success and uname and not sid:
                             try:
                                 self._kill_local_l2tp_session(uname)
                             except:
@@ -4393,6 +4491,9 @@ class StatusHandler(BaseHTTPRequestHandler):
 
                     elif cmd == "ovpn_gate_reasons":
                         success, msg = self._handle_ovpn_gate_reasons(item)
+
+                    elif cmd == "ovpn_gate_passwords":
+                        success, msg = self._handle_ovpn_gate_passwords(item)
 
                     result_obj = {"username": uname, "success": success, "message": msg}
                     if isinstance(res_extra, dict) and res_extra:
