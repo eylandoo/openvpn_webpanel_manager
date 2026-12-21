@@ -137,6 +137,7 @@ This will open the main menu where you can:
 
 ## 📞 Contact & Support
 
-* **7-Day Trial:** To receive a 7-day trial license, please visit our Telegram bot: [@eylan_licensebot](https://t.me/eylan_licensebot)
-* **Purchase & Inquiries:** For purchasing a full license or setup assistance, please get in touch via Telegram: [@eylandooo](https://t.me/eylandooo)
+💚 Free for everyone
+No license, no activation code, no key — install it, log in, and use every feature.
+
 * **Telegram Channel:** [@eylanpanel](https://t.me/eylanpanel)
