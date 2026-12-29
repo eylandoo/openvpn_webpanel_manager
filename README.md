@@ -1,4 +1,4 @@
-# OVPN Manager: A High-Performance Multi-Protocol Web Panel
+# OVPN Manager: A High-Performance Multi-Protocol Web Panel (Free 100%)
 
 [![Python](https://img.shields.io/badge/Python-3.9+-blue?logo=python)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/Flask-2.x-black?logo=flask)](https://flask.palletsprojects.com/)
